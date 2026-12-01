@@ -1292,8 +1292,13 @@
   #control-hub.hub-focus .sets-header-row span{font-size:11px; letter-spacing:0;}
   #control-hub.hub-focus .add-set-row{padding:20px; font-size:22px;}
   #control-hub.hub-focus .hub-focus-actions{
-    display:flex; justify-content:center; margin-top:18px;
+    display:flex; justify-content:center; align-items:center; flex-wrap:wrap; gap:10px; margin-top:18px;
   }
+  .hub-focus-finish{
+    padding:13px 26px; border-radius:22px; font-size:14.5px; font-weight:700;
+    background:var(--accent); color:#1c1000;
+  }
+  .hub-focus-finish.hidden{display:none;}
   .hub-focus-exit{
     padding:13px 26px; border-radius:22px; font-size:14.5px; font-weight:700;
     background:var(--surface-3); color:var(--text);
@@ -1406,6 +1411,7 @@
       <div class="hub-sets" id="hub-sets"></div>
       <div class="hub-upnext" id="hub-upnext"></div>
       <div class="hub-focus-actions">
+        <button class="hub-focus-finish" id="hub-focus-finish-btn">✓ Terminer l'exercice</button>
         <button class="hub-focus-exit" id="hub-focus-exit-btn">↓ Revenir à la liste</button>
       </div>
       <div id="rest-overlay" class="hidden hub-rest-data">
@@ -1647,9 +1653,9 @@
    ============================================================ */
 // Bumped on every change. Shown in Réglages so it is easy to confirm, in standalone
 // ("app") mode, that a freshly deployed build actually replaced the cached one.
-const APP_VERSION = "1.40.0";
-const APP_BUILD_DATE = "2026-10-19";
-const APP_BUILD_TIME = "18:25:37";
+const APP_VERSION = "1.41.0";
+const APP_BUILD_DATE = "2026-12-01";
+const APP_BUILD_TIME = "21:12:00";
 
 // Applies the opt-in "stretch to screen" compensation (see Réglages). Re-measured on
 // events that can change the viewport, since the discrepancy is not always present.
@@ -3485,7 +3491,9 @@ function tickRest(){
 function getCurrentSetContext(){
   const session = getWorkingSession();
   if(!session) return null;
+  // Routine order (what the list shows), not the order in which sets happened to be created.
   const orderedExIds = [];
+  hubExerciseList().forEach(id=>{ if(!orderedExIds.includes(id)) orderedExIds.push(id); });
   session.sets.forEach(st=>{ if(!orderedExIds.includes(st.exerciseId)) orderedExIds.push(st.exerciseId); });
 
   // While a finished set's rest is counting, stay on that set.
@@ -3523,19 +3531,40 @@ function getCurrentSetContext(){
     hubFocusExId = null;
   }
 
+  // Between two exercises: the table below must be the one the title announces.
+  if(activeRest && activeRest.neutral){
+    const pick = pickNextExercise(session, null);
+    if(!pick || !pick.set) return null;
+    const pEx = getExercise(pick.exId);
+    const pSets = session.sets.filter(st=>st.exerciseId===pick.exId).sort((a,b)=>a.order-b.order);
+    const pIdx = pSets.indexOf(pick.set);
+    if(pEx && pIdx >= 0) return { session, ex: pEx, set: pick.set, idx: pIdx, total: pSets.length };
+    return null;
+  }
+
+  // An exercise closed by hand ("terminé") never comes back by itself, even with
+  // sets left undone.
+  const isDone = (id)=>{ const st = session.exerciseState && session.exerciseState[id]; return !!(st && st.status === "done"); };
   // Prefer an exercise explicitly marked active.
   let exId = orderedExIds.find(id=>{
     const st = session.exerciseState && session.exerciseState[id];
-    return st && st.status === "active";
+    return st && st.status === "active" && session.sets.some(x=>x.exerciseId===id && !x.completed);
   });
   // Otherwise, any set already started.
   if(!exId){
-    const started = session.sets.find(st=>st.startedAt && !st.completed);
+    const started = session.sets.find(st=>st.startedAt && !st.completed && !isDone(st.exerciseId));
     if(started) exId = started.exerciseId;
   }
-  // Otherwise, the first exercise that still has unfinished sets.
+  // Otherwise, the first exercise (in the routine's order) that still has work.
   if(!exId){
-    exId = orderedExIds.find(id=> session.sets.some(st=>st.exerciseId===id && !st.completed));
+    const pick = pickNextExercise(session, null);
+    if(pick){
+      if(!pick.set){
+        const w = currentWorkoutFilter === "ALL" ? findWorkoutContaining(pick.exId) : currentWorkoutFilter;
+        materializeExercise(pick.exId, w);
+      }
+      exId = pick.exId;
+    }
   }
   if(!exId) return null;
 
@@ -3624,6 +3653,35 @@ function renderHubSets(ctx){
   inner.appendChild(addRow);
 
   wrap.appendChild(inner);
+}
+
+// Closes the exercise on screen without leaving full screen: it is marked done, any
+// rest running becomes the neutral gap between two exercises, and the player moves
+// on to what comes next.
+function hubActiveExerciseId(session){
+  if(!session || !session.exerciseState) return null;
+  return Object.keys(session.exerciseState).find(id=>{
+    const st = session.exerciseState[id];
+    return st && st.status === "active" && getExercise(id);
+  }) || null;
+}
+
+// Only ever closes the exercise that is in progress, whichever one is on screen.
+function finishExerciseFromHub(){
+  const session = getWorkingSession();
+  const exId = hubActiveExerciseId(session);
+  if(!exId) return;
+  if(session.sets.some(st=>st.exerciseId===exId && st.startedAt && !st.completed)) return;
+  const cur = session.exerciseState[exId];
+  const exName = getExercise(exId).name;
+  const startedAt = cur.startedAt || Date.now();
+  session.exerciseState[exId] = { status:"done", startedAt, doneAt: Date.now(), durationSec: Math.round((Date.now() - startedAt)/1000) };
+  logEvent("exercise_done", { exercise: exName, durationSec: session.exerciseState[exId].durationSec, from:"player" });
+  if(activeRest && activeRest.exerciseId === exId) makeRestNeutral("exercise_closed_from_player");
+  if(hubFocusExId === exId) hubFocusExId = null;
+  hubPinnedSetId = null;
+  persist();
+  renderSeance();
 }
 
 function exitHubFocus(){
@@ -3803,6 +3861,17 @@ function renderControlHub(){
 
   const ctx = getCurrentSetContext();
   renderHubSets(ctx);
+  const finBtn = document.getElementById("hub-focus-finish-btn");
+  if(finBtn){
+    const aId = ctx ? hubActiveExerciseId(ctx.session) : null;
+    const running = !!(aId && ctx.session.sets.some(st=>st.exerciseId===aId && st.startedAt && !st.completed));
+    finBtn.classList.toggle("hidden", !aId || running);
+    if(aId){
+      finBtn.textContent = (ctx.ex.id === aId)
+        ? "✓ Terminer l'exercice"
+        : "✓ Terminer « " + getExercise(aId).name + " » (en cours)";
+    }
+  }
   if(!activeRest){
     const totalEl = document.getElementById("hub-rest-total");
     if(totalEl){ totalEl.classList.remove("show"); totalEl.textContent = ""; }
@@ -3836,7 +3905,11 @@ function renderControlHub(){
       restNoteEl.onclick = rHas ? (e)=>{ e.stopPropagation(); openMachineNoteEditor(rEx); } : null;
     }
     subEl.textContent = activeRest.neutral
-      ? "Repos entre exercices · sans objectif"
+      ? (ctx
+        ? "Série " + (ctx.idx+1) + "/" + ctx.total + " · " +
+          formatMetric1(ctx.ex, ctx.set.weight) + " " + metric1UnitLabel(ctx.ex) + " × " +
+          formatMetric2(ctx.ex, ctx.set.reps) + (getRepsMode(ctx.ex)==="duration" ? "" : " " + metric2UnitLabel(ctx.ex))
+        : "")
       : (overtime
         ? "Repos dépassé · prévu " + formatMMSS(activeRest.targetSec)
         : "Repos en cours · prévu " + formatMMSS(activeRest.targetSec));
@@ -3941,6 +4014,10 @@ function renderControlHub(){
 }
 
 
+document.getElementById("hub-focus-finish-btn").addEventListener("click", (e)=>{
+  e.stopPropagation();
+  finishExerciseFromHub();
+});
 document.getElementById("hub-focus-exit-btn").addEventListener("click", (e)=>{
   e.stopPropagation();
   exitHubFocus();
@@ -3989,10 +4066,49 @@ function hubExerciseList(){
 
 // Walks the routine in order and returns the first set that still needs doing,
 // skipping past the given set id. Materializes exercises as needed.
+// What to present when no exercise is being worked on (rest between two exercises,
+// or the one just left is finished): the exercise already started if there is one,
+// otherwise the first one in the routine's order that still has something to do.
+// Walking "after the finished exercise" instead skipped every unfinished exercise
+// placed before it in the list and landed on a random one further down.
+function pickNextExercise(session, exceptExId){
+  if(!session) return null;
+  const list = hubExerciseList();
+  const todo = (exId)=>{
+    if(exId === exceptExId) return null;
+    const sets = session.sets.filter(st=>st.exerciseId===exId).sort((a,b)=>a.order-b.order);
+    const st = session.exerciseState && session.exerciseState[exId];
+    if(st && st.status === "done") return null;
+    const open = sets.find(x=>!x.completed);
+    if(open) return { exId, set: open, active: !!(st && st.status === "active") };
+    if(!sets.length) return { exId, set: null, active: !!(st && st.status === "active") };
+    return null;
+  };
+  const cands = list.map(todo).filter(Boolean);
+  return cands.find(c=>c.active) || cands[0] || null;
+}
+
 function findNextIncompleteSet(afterSetId){
   const session = getWorkingSession();
   if(!session) return null;
   const list = hubExerciseList();
+  // Leaving a finished exercise (or in a neutral rest): the marker means nothing.
+  if(afterSetId){
+    const fromSet = session.sets.find(st=>st.id === afterSetId);
+    if(fromSet){
+      const fs = session.exerciseState && session.exerciseState[fromSet.exerciseId];
+      const finished = (fs && fs.status === "done") ||
+        session.sets.filter(st=>st.exerciseId===fromSet.exerciseId).every(st=>st.completed);
+      if(finished || (activeRest && activeRest.neutral)){
+        const pick = pickNextExercise(session, fromSet.exerciseId);
+        if(pick) return { exId: pick.exId, set: pick.set };
+        return null;
+      }
+    }
+  } else if(activeRest && activeRest.neutral){
+    const pick = pickNextExercise(session, null);
+    if(pick) return { exId: pick.exId, set: pick.set };
+  }
   let seen = !afterSetId;
   for(const exId of list){
     const sets = session.sets.filter(st=>st.exerciseId===exId).sort((a,b)=>a.order-b.order);
